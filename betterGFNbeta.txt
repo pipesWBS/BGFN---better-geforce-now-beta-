@@ -1,0 +1,956 @@
+// ==UserScript==
+// @name         Better GFN
+// @namespace    https://github.com/better-gfn
+// @version      1.0.0
+// @description  Clarity boost, color tuning, WebRTC bitrate/codec overrides, crosshair, audio booster, stats HUD and tools for GeForce NOW. Built with pure DOM creation (no innerHTML).
+// @match        https://geforcenow.com/*
+// @match        https://*.geforcenow.com/*
+// @run-at       document-start
+// @noframes
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_addStyle
+// @grant        unsafeWindow
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  /* ------------------------------------------------------------------ *
+   *  Settings
+   * ------------------------------------------------------------------ */
+  const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  const KEY = 'bgfn_settings_v1';
+
+  const DEFAULTS = {
+    tab: 'video',
+    // video
+    sharpness: 0,
+    brightness: 100,
+    contrast: 100,
+    saturation: 100,
+    zoom: 100,
+    fit: 'contain',
+    hideCursor: false,
+    // stream
+    maxBitrate: 0,
+    codec: 'auto',
+    // aim & audio
+    crosshair: false,
+    xhShape: 'dot',
+    xhSize: 10,
+    xhColor: '#ff3b3b',
+    volume: 100,
+    mono: false,
+    // tools
+    hud: false,
+    antiAfk: false,
+    autoSkip: false,
+  };
+
+  function loadSettings() {
+    try {
+      const raw = GM_getValue(KEY, '');
+      if (!raw) return {};
+      return typeof raw === 'string' ? JSON.parse(raw) : raw;
+    } catch (e) {
+      return {};
+    }
+  }
+
+  const S = Object.assign({}, DEFAULTS, loadSettings());
+
+  let saveTimer = null;
+  function persist() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(function () {
+      try { GM_setValue(KEY, JSON.stringify(S)); } catch (e) { /* ignore */ }
+    }, 120);
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  WebRTC: SDP interceptor (installed immediately, at document-start)
+   * ------------------------------------------------------------------ */
+  const CODEC_NAMES = { AV1: ['AV1', 'AV1X'], H265: ['H265', 'HEVC'], H264: ['H264'] };
+  const pcs = [];
+  let activePC = null;
+  let sdpPatches = 0;
+  let onSdpPatch = null;
+
+  function mungeSDP(sdp) {
+    const mbps = Number(S.maxBitrate) || 0;
+    const codec = S.codec;
+    if (!mbps && codec === 'auto') return sdp;
+
+    const eol = sdp.indexOf('\r\n') !== -1 ? '\r\n' : '\n';
+    const lines = sdp.split(/\r?\n/);
+
+    // Split into sections: session level first, then one per m= line.
+    const sections = [];
+    let cur = { kind: null, lines: [] };
+    sections.push(cur);
+    for (const l of lines) {
+      if (l.indexOf('m=') === 0) {
+        cur = { kind: l.slice(2).split(' ')[0], lines: [l] };
+        sections.push(cur);
+      } else {
+        cur.lines.push(l);
+      }
+    }
+
+    for (const sec of sections) {
+      if (sec.kind !== 'video') continue;
+
+      // --- Bitrate -----------------------------------------------------
+      if (mbps > 0) {
+        const kbps = Math.round(mbps * 1000);
+        const bps = kbps * 1000;
+        let hasAS = false;
+        let hasTIAS = false;
+        sec.lines = sec.lines.map(function (l) {
+          if (/^b=AS:/.test(l)) { hasAS = true; return 'b=AS:' + kbps; }
+          if (/^b=TIAS:/.test(l)) { hasTIAS = true; return 'b=TIAS:' + bps; }
+          if (l.indexOf('a=fmtp:') === 0 && /x-google-max-bitrate=\d+/.test(l)) {
+            return l.replace(/x-google-max-bitrate=\d+/g, 'x-google-max-bitrate=' + kbps);
+          }
+          return l;
+        });
+        if (!hasAS || !hasTIAS) {
+          let at = 0;
+          for (let i = 0; i < sec.lines.length; i++) {
+            if (sec.lines[i].indexOf('c=') === 0) { at = i; break; }
+          }
+          const add = [];
+          if (!hasAS) add.push('b=AS:' + kbps);
+          if (!hasTIAS) add.push('b=TIAS:' + bps);
+          sec.lines.splice.apply(sec.lines, [at + 1, 0].concat(add));
+        }
+      }
+
+      // --- Codec preference -------------------------------------------
+      if (codec !== 'auto' && CODEC_NAMES[codec]) {
+        const wanted = CODEC_NAMES[codec];
+        const mLine = sec.lines[0].split(' ');
+        const header = mLine.slice(0, 3);
+        const pts = mLine.slice(3);
+        const nameByPt = {};
+        const aptByPt = {};
+        for (const l of sec.lines) {
+          let m = /^a=rtpmap:(\d+) ([^/\s]+)\//.exec(l);
+          if (m) nameByPt[m[1]] = m[2].toUpperCase();
+          m = /^a=fmtp:(\d+) .*\bapt=(\d+)/.exec(l);
+          if (m) aptByPt[m[1]] = m[2];
+        }
+        const preferred = pts.filter(function (pt) { return wanted.indexOf(nameByPt[pt]) !== -1; });
+        if (preferred.length) {
+          const rtx = pts.filter(function (pt) { return aptByPt[pt] && preferred.indexOf(aptByPt[pt]) !== -1; });
+          const front = preferred.concat(rtx);
+          const rest = pts.filter(function (pt) { return front.indexOf(pt) === -1; });
+          sec.lines[0] = header.concat(front, rest).join(' ');
+        }
+      }
+    }
+
+    const out = [];
+    for (const sec of sections) for (const l of sec.lines) out.push(l);
+    return out.join(eol);
+  }
+
+  function wrapDesc(desc) {
+    try {
+      if (!desc || typeof desc.sdp !== 'string' || !desc.sdp) return desc;
+      const sdp = mungeSDP(desc.sdp);
+      if (sdp === desc.sdp) return desc;
+      sdpPatches++;
+      if (onSdpPatch) onSdpPatch();
+      return { type: desc.type, sdp: sdp };
+    } catch (e) {
+      return desc;
+    }
+  }
+
+  function registerPC(pc) {
+    pcs.push(pc);
+    activePC = pc;
+    pc.addEventListener('connectionstatechange', function () {
+      if (pc.connectionState === 'closed') {
+        const i = pcs.indexOf(pc);
+        if (i > -1) pcs.splice(i, 1);
+        if (activePC === pc) activePC = pcs[pcs.length - 1] || null;
+      }
+    });
+  }
+
+  (function installRTCHook() {
+    const Native = W.RTCPeerConnection;
+    if (!Native || Native.__bgfn) return;
+
+    const origSLD = Native.prototype.setLocalDescription;
+    const origSRD = Native.prototype.setRemoteDescription;
+
+    Native.prototype.setLocalDescription = function (desc) {
+      const args = Array.prototype.slice.call(arguments);
+      if (args.length) args[0] = wrapDesc(desc);
+      return origSLD.apply(this, args);
+    };
+    Native.prototype.setRemoteDescription = function (desc) {
+      const args = Array.prototype.slice.call(arguments);
+      if (args.length) args[0] = wrapDesc(desc);
+      return origSRD.apply(this, args);
+    };
+
+    function PatchedPC() {
+      const pc = new (Function.prototype.bind.apply(Native, [null].concat(Array.prototype.slice.call(arguments))))();
+      registerPC(pc);
+      return pc;
+    }
+    PatchedPC.prototype = Native.prototype;
+    Object.setPrototypeOf(PatchedPC, Native);
+    PatchedPC.__bgfn = true;
+
+    W.RTCPeerConnection = PatchedPC;
+    if (W.webkitRTCPeerConnection) W.webkitRTCPeerConnection = PatchedPC;
+  })();
+
+  /* ------------------------------------------------------------------ *
+   *  Styles
+   * ------------------------------------------------------------------ */
+  GM_addStyle([
+    '#bgfn-root [hidden]{display:none!important}',
+    '#bgfn-toggle{position:fixed;top:12px;right:12px;z-index:2147483647;background:#76b900;color:#0b0d0f;border:0;border-radius:8px;padding:8px 14px;font:600 13px/1 system-ui,"Segoe UI",Roboto,sans-serif;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.45)}',
+    '#bgfn-toggle:hover{background:#86d100}',
+    '#bgfn-toggle:focus-visible,.bgfn-btn:focus-visible,.bgfn-tab:focus-visible{outline:2px solid #fff;outline-offset:2px}',
+    '#bgfn-panel{position:fixed;top:54px;right:12px;z-index:2147483647;width:360px;max-width:calc(100vw - 24px);max-height:calc(100vh - 70px);display:flex;flex-direction:column;background:rgba(18,20,23,0.97);color:#e6e8eb;border:1px solid rgba(255,255,255,.09);border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.6);font:13px/1.4 system-ui,"Segoe UI",Roboto,sans-serif;overflow:hidden}',
+    '#bgfn-panel *{box-sizing:border-box}',
+    '.bgfn-head{display:flex;justify-content:space-between;align-items:baseline;padding:12px 16px 4px}',
+    '.bgfn-title{font-weight:700;font-size:14px;color:#76b900}',
+    '.bgfn-hint{color:#8b9199;font-size:12px}',
+    '.bgfn-tabs{display:flex;border-bottom:1px solid rgba(255,255,255,.08);padding:0 8px}',
+    '.bgfn-tab{flex:1;background:none;border:0;border-bottom:2px solid transparent;color:#8b9199;padding:10px 4px;font:600 12px/1 inherit;font-family:inherit;white-space:nowrap;cursor:pointer}',
+    '.bgfn-tab:hover{color:#e6e8eb}',
+    '.bgfn-tab.active{color:#76b900;border-bottom-color:#76b900}',
+    '.bgfn-body{padding:6px 16px 16px;overflow-y:auto}',
+    '.bgfn-h{margin:16px 0 6px;font-size:12px;font-weight:600;color:#8b9199}',
+    '.bgfn-row{margin:12px 0}',
+    '.bgfn-line{display:flex;justify-content:space-between;align-items:center;gap:12px}',
+    '.bgfn-val{color:#76b900;font-variant-numeric:tabular-nums;min-width:56px;text-align:right}',
+    '.bgfn-row input[type=range]{width:100%;margin:6px 0 0;accent-color:#76b900}',
+    '.bgfn-row select{background:#23272d;color:#e6e8eb;border:1px solid rgba(255,255,255,.12);border-radius:6px;padding:6px 8px;font:inherit;max-width:58%}',
+    '.bgfn-row input[type=color]{width:44px;height:28px;padding:0;border:1px solid rgba(255,255,255,.12);border-radius:6px;background:#23272d;cursor:pointer}',
+    '.bgfn-switch{display:flex;justify-content:space-between;align-items:center;gap:12px;cursor:pointer}',
+    '.bgfn-switch input{position:absolute;opacity:0;width:0;height:0}',
+    '.bgfn-track{position:relative;flex:none;width:36px;height:20px;border-radius:10px;background:#3a4048;transition:background .15s}',
+    '.bgfn-track::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#e6e8eb;transition:transform .15s}',
+    '.bgfn-switch input:checked + .bgfn-track{background:#76b900}',
+    '.bgfn-switch input:checked + .bgfn-track::after{transform:translateX(16px);background:#0b0d0f}',
+    '.bgfn-switch input:focus-visible + .bgfn-track{outline:2px solid #fff;outline-offset:2px}',
+    '.bgfn-presets{display:grid;grid-template-columns:1fr 1fr;gap:8px}',
+    '.bgfn-btn{background:#23272d;color:#e6e8eb;border:1px solid rgba(255,255,255,.12);border-radius:8px;padding:9px 10px;font:600 12.5px/1.1 inherit;font-family:inherit;cursor:pointer;text-align:center}',
+    '.bgfn-btn:hover{border-color:rgba(118,185,0,.6)}',
+    '.bgfn-btn.active{border-color:#76b900;color:#76b900}',
+    '.bgfn-btn.primary{background:#76b900;border-color:#76b900;color:#0b0d0f;width:100%}',
+    '.bgfn-btn.primary:hover{background:#86d100}',
+    '.bgfn-note{color:#8b9199;font-size:12px;margin:6px 0 0}',
+    '#bgfn-xh{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);pointer-events:none;z-index:2147483645}',
+    '#bgfn-hud{position:fixed;left:12px;bottom:12px;z-index:2147483646;pointer-events:none;min-width:210px;padding:8px 10px;border-radius:6px;background:rgba(0,0,0,.62);color:#aab0b7;font:12px/1.55 ui-monospace,Menlo,Consolas,monospace}',
+    '.bgfn-hud-row{display:flex;justify-content:space-between;gap:16px}',
+    '.bgfn-hud-v{color:#76b900}',
+    '#bgfn-toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:2147483647;background:rgba(18,20,23,.97);color:#e6e8eb;border:1px solid #76b900;border-radius:8px;padding:8px 14px;font:13px/1.3 system-ui,"Segoe UI",Roboto,sans-serif;pointer-events:none}',
+    '@media (prefers-reduced-motion:reduce){.bgfn-track,.bgfn-track::after{transition:none}}',
+  ].join('\n'));
+
+  /* ------------------------------------------------------------------ *
+   *  DOM helper (no innerHTML anywhere)
+   * ------------------------------------------------------------------ */
+  function el(tag, props) {
+    const n = document.createElement(tag);
+    let deferredValue;
+    if (props) {
+      for (const k of Object.keys(props)) {
+        const v = props[k];
+        if (v === null || v === undefined) continue;
+        if (k === 'class') n.className = v;
+        else if (k === 'text') n.textContent = v;
+        else if (k === 'value') deferredValue = v;
+        else if (k === 'checked') n.checked = !!v;
+        else if (k.indexOf('on') === 0) n.addEventListener(k.slice(2), v);
+        else n.setAttribute(k, v);
+      }
+    }
+    for (let i = 2; i < arguments.length; i++) appendKids(n, arguments[i]);
+    if (deferredValue !== undefined) n.value = deferredValue;
+    return n;
+  }
+  function appendKids(n, kid) {
+    if (kid === null || kid === undefined || kid === false) return;
+    if (Array.isArray(kid)) { kid.forEach(function (k) { appendKids(n, k); }); return; }
+    n.appendChild(typeof kid === 'string' ? document.createTextNode(kid) : kid);
+  }
+  function svgEl(tag, attrs) {
+    const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const k of Object.keys(attrs || {})) n.setAttribute(k, attrs[k]);
+    return n;
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Video styling
+   * ------------------------------------------------------------------ */
+  let kernelEl = null;
+
+  function buildSharpenSvg() {
+    const svg = svgEl('svg', {
+      width: '0', height: '0', 'aria-hidden': 'true', focusable: 'false',
+      style: 'position:absolute;width:0;height:0;overflow:hidden',
+    });
+    const filter = svgEl('filter', {
+      id: 'bgfn-sharpen-filter', x: '0', y: '0', width: '1', height: '1',
+      'color-interpolation-filters': 'sRGB',
+    });
+    kernelEl = svgEl('feConvolveMatrix', {
+      order: '3', kernelMatrix: '0 0 0 0 1 0 0 0 0',
+      preserveAlpha: 'true', edgeMode: 'duplicate',
+    });
+    filter.appendChild(kernelEl);
+    svg.appendChild(filter);
+    return svg;
+  }
+
+  function updateKernel() {
+    if (!kernelEl) return;
+    const s = Math.max(0, Math.min(1, S.sharpness / 100));
+    const c = (1 + 4 * s).toFixed(4);
+    const n = (-s).toFixed(4);
+    kernelEl.setAttribute('kernelMatrix', ['0', n, '0', n, c, n, '0', n, '0'].join(' '));
+  }
+
+  function setProp(v, prop, val) {
+    const st = v.style;
+    if (val === null) {
+      if (st.getPropertyValue(prop)) st.removeProperty(prop);
+    } else if (st.getPropertyValue(prop) !== val || st.getPropertyPriority(prop) !== 'important') {
+      st.setProperty(prop, val, 'important');
+    }
+  }
+
+  function applyVideo(v) {
+    const f = [];
+    if (S.sharpness > 0) f.push('url(#bgfn-sharpen-filter)');
+    if (S.brightness !== 100) f.push('brightness(' + (S.brightness / 100) + ')');
+    if (S.contrast !== 100) f.push('contrast(' + (S.contrast / 100) + ')');
+    if (S.saturation !== 100) f.push('saturate(' + (S.saturation / 100) + ')');
+    setProp(v, 'filter', f.length ? f.join(' ') : null);
+
+    if (S.zoom !== 100) {
+      setProp(v, 'transform', 'scale(' + (S.zoom / 100) + ')');
+      setProp(v, 'transform-origin', 'center center');
+    } else {
+      setProp(v, 'transform', null);
+      setProp(v, 'transform-origin', null);
+    }
+    setProp(v, 'object-fit', S.fit);
+    setProp(v, 'cursor', S.hideCursor ? 'none' : null);
+  }
+
+  function applyAll() {
+    updateKernel();
+    const vids = document.querySelectorAll('video');
+    for (let i = 0; i < vids.length; i++) {
+      applyVideo(vids[i]);
+      if (audioOn) connectVideo(vids[i]);
+    }
+  }
+
+  let rafPending = false;
+  function scheduleApply() {
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(function () { rafPending = false; applyAll(); });
+  }
+
+  function startVideoObserver() {
+    const mo = new MutationObserver(function (muts) {
+      for (const m of muts) {
+        for (const n of m.addedNodes) {
+          if (n.nodeType === 1 && (n.tagName === 'VIDEO' || (n.querySelector && n.querySelector('video')))) {
+            scheduleApply();
+            return;
+          }
+        }
+      }
+    });
+    mo.observe(document.documentElement, { childList: true, subtree: true });
+    // Cheap safety net in case the app rewrites inline styles on an existing <video>.
+    setInterval(applyAll, 3000);
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Audio booster
+   * ------------------------------------------------------------------ */
+  let actx = null;
+  let gainNode = null;
+  let audioOn = false;
+  let audioStatusEl = null;
+  const sourceMap = new WeakMap();
+
+  function setAudioStatus(text) { if (audioStatusEl) audioStatusEl.textContent = text; }
+
+  function updateAudio() {
+    if (!gainNode) return;
+    gainNode.gain.value = S.volume / 100;
+    gainNode.channelInterpretation = 'speakers';
+    if (S.mono) {
+      gainNode.channelCountMode = 'explicit';
+      gainNode.channelCount = 1;
+    } else {
+      gainNode.channelCountMode = 'max';
+      gainNode.channelCount = 2;
+    }
+  }
+
+  function connectVideo(v) {
+    if (!actx || sourceMap.has(v)) return;
+    try {
+      const src = actx.createMediaElementSource(v);
+      src.connect(gainNode);
+      sourceMap.set(v, src);
+      setAudioStatus('Audio boost active.');
+    } catch (e) {
+      setAudioStatus('Could not attach to this video: ' + e.message);
+    }
+  }
+
+  function activateAudio() {
+    try {
+      if (!actx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        actx = new AC();
+        gainNode = actx.createGain();
+        gainNode.connect(actx.destination);
+      }
+      updateAudio();
+      audioOn = true;
+      const p = actx.resume();
+      if (p && p.catch) p.catch(function () { /* needs gesture */ });
+      const vids = document.querySelectorAll('video');
+      if (!vids.length) {
+        setAudioStatus('Ready. It will attach as soon as a video appears.');
+      } else {
+        for (let i = 0; i < vids.length; i++) connectVideo(vids[i]);
+      }
+    } catch (e) {
+      setAudioStatus('Audio boost failed: ' + e.message);
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Crosshair
+   * ------------------------------------------------------------------ */
+  let xhEl = null;
+
+  function renderCrosshair() {
+    if (!xhEl) return;
+    xhEl.hidden = !S.crosshair;
+    while (xhEl.firstChild) xhEl.removeChild(xhEl.firstChild);
+    const size = S.xhSize;
+    const color = S.xhColor;
+    const t = Math.max(2, Math.round(size / 6));
+    const outline = '0 0 0 1px rgba(0,0,0,.65)';
+    xhEl.style.width = size + 'px';
+    xhEl.style.height = size + 'px';
+
+    if (S.xhShape === 'plus') {
+      xhEl.appendChild(el('div', {
+        style: 'position:absolute;left:0;top:50%;width:100%;height:' + t + 'px;margin-top:-' + (t / 2) +
+          'px;background:' + color + ';box-shadow:' + outline,
+      }));
+      xhEl.appendChild(el('div', {
+        style: 'position:absolute;top:0;left:50%;height:100%;width:' + t + 'px;margin-left:-' + (t / 2) +
+          'px;background:' + color + ';box-shadow:' + outline,
+      }));
+    } else if (S.xhShape === 'circle') {
+      xhEl.appendChild(el('div', {
+        style: 'width:100%;height:100%;box-sizing:border-box;border-radius:50%;border:' + t + 'px solid ' +
+          color + ';box-shadow:' + outline + ',inset ' + outline,
+      }));
+    } else {
+      xhEl.appendChild(el('div', {
+        style: 'width:100%;height:100%;border-radius:50%;background:' + color + ';box-shadow:' + outline,
+      }));
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Stats HUD
+   * ------------------------------------------------------------------ */
+  let hudEl = null;
+  let hudTimer = null;
+  let hudBusy = false;
+  const hudVals = {};
+  let prevBytes = null;
+
+  function buildHud() {
+    hudEl = el('div', { id: 'bgfn-hud', hidden: 'hidden' });
+    [['res', 'Resolution'], ['fps', 'FPS'], ['br', 'Bitrate'], ['lost', 'Packets lost'], ['ping', 'Ping']].forEach(function (r) {
+      const v = el('span', { class: 'bgfn-hud-v', text: '–' });
+      hudVals[r[0]] = v;
+      hudEl.appendChild(el('div', { class: 'bgfn-hud-row' }, el('span', { text: r[1] }), v));
+    });
+    return hudEl;
+  }
+
+  function renderHud(info) {
+    const d = '–';
+    hudVals.res.textContent = info && info.width ? info.width + '×' + info.height : d;
+    hudVals.fps.textContent = info && info.fps != null ? String(Math.round(info.fps)) : d;
+    hudVals.br.textContent = info && info.mbps != null ? info.mbps.toFixed(1) + ' Mbps' : d;
+    hudVals.lost.textContent = info && info.lost != null ? String(info.lost) : d;
+    hudVals.ping.textContent = info && info.rtt != null ? Math.round(info.rtt) + ' ms' : d;
+  }
+
+  function parseStats(report) {
+    const info = { hasVideo: false, width: null, height: null, fps: null, mbps: null, lost: null, rtt: null };
+    let pairOk = null;
+    let pairAny = null;
+    report.forEach(function (r) {
+      if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
+        info.hasVideo = true;
+        info.width = r.frameWidth || null;
+        info.height = r.frameHeight || null;
+        info.fps = r.framesPerSecond != null ? r.framesPerSecond : null;
+        info.lost = r.packetsLost != null ? r.packetsLost : null;
+        if (prevBytes && prevBytes.id === r.id && r.timestamp > prevBytes.ts) {
+          info.mbps = ((r.bytesReceived - prevBytes.bytes) * 8) / ((r.timestamp - prevBytes.ts) / 1000) / 1e6;
+        }
+        prevBytes = { id: r.id, bytes: r.bytesReceived, ts: r.timestamp };
+      } else if (r.type === 'candidate-pair' && r.currentRoundTripTime != null) {
+        if (r.nominated && r.state === 'succeeded') pairOk = r;
+        else if (r.state === 'succeeded') pairAny = pairAny || r;
+      }
+    });
+    const pair = pairOk || pairAny;
+    if (pair) info.rtt = pair.currentRoundTripTime * 1000;
+    return info;
+  }
+
+  async function pollStats() {
+    if (hudBusy || !S.hud) return;
+    hudBusy = true;
+    try {
+      let shown = false;
+      for (let i = pcs.length - 1; i >= 0; i--) {
+        try {
+          const info = parseStats(await pcs[i].getStats());
+          if (info.hasVideo) {
+            activePC = pcs[i];
+            renderHud(info);
+            shown = true;
+            break;
+          }
+        } catch (e) { /* try next connection */ }
+      }
+      if (!shown) renderHud(null);
+    } finally {
+      hudBusy = false;
+    }
+  }
+
+  function setHud(on) {
+    clearInterval(hudTimer);
+    hudTimer = null;
+    if (hudEl) hudEl.hidden = !on;
+    if (on) {
+      prevBytes = null;
+      pollStats();
+      hudTimer = setInterval(pollStats, 1000);
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Anti-AFK
+   * ------------------------------------------------------------------ */
+  let afkTimer = null;
+  let afkFlip = 1;
+
+  function setAfk(on) {
+    clearInterval(afkTimer);
+    afkTimer = null;
+    if (!on) return;
+    afkTimer = setInterval(function () {
+      afkFlip = -afkFlip;
+      const target = document.querySelector('video') || document.body;
+      const x = Math.round(window.innerWidth / 2) + afkFlip;
+      const y = Math.round(window.innerHeight / 2);
+      target.dispatchEvent(new MouseEvent('mousemove', {
+        bubbles: true, cancelable: true, clientX: x, clientY: y, movementX: afkFlip, movementY: 0,
+      }));
+    }, 3 * 60 * 1000);
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Auto-skip popups
+   * ------------------------------------------------------------------ */
+  let skipObserver = null;
+  let skipTimer = null;
+  const clickedSkip = new WeakSet();
+  const SKIP_RE = /skip|dismiss/i;
+
+  function scanSkip() {
+    const root = document.getElementById('bgfn-root');
+    const btns = document.querySelectorAll('button, [role="button"]');
+    for (let i = 0; i < btns.length; i++) {
+      const b = btns[i];
+      if (clickedSkip.has(b) || (root && root.contains(b))) continue;
+      const text = (b.textContent || b.getAttribute('aria-label') || '').trim();
+      if (!text || text.length > 40 || !SKIP_RE.test(text)) continue;
+      const r = b.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0 || getComputedStyle(b).visibility === 'hidden') continue;
+      clickedSkip.add(b);
+      b.click();
+    }
+  }
+
+  function setAutoSkip(on) {
+    if (skipObserver) { skipObserver.disconnect(); skipObserver = null; }
+    clearTimeout(skipTimer);
+    skipTimer = null;
+    if (!on) return;
+    skipObserver = new MutationObserver(function () {
+      if (skipTimer) return;
+      skipTimer = setTimeout(function () { skipTimer = null; scanSkip(); }, 250);
+    });
+    skipObserver.observe(document.documentElement, { childList: true, subtree: true });
+    scanSkip();
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Screenshot + toast
+   * ------------------------------------------------------------------ */
+  let toastEl = null;
+  let toastTimer = null;
+  function toast(msg) {
+    if (!toastEl) return;
+    toastEl.textContent = msg;
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.hidden = true; }, 2200);
+  }
+
+  function screenshot() {
+    const v = document.querySelector('video');
+    if (!v || !v.videoWidth) { toast('No video frame to capture yet.'); return; }
+    try {
+      const c = document.createElement('canvas');
+      c.width = v.videoWidth;
+      c.height = v.videoHeight;
+      c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+      c.toBlob(function (blob) {
+        if (!blob) { toast('Screenshot failed.'); return; }
+        const d = new Date();
+        const p = function (n) { return String(n).padStart(2, '0'); };
+        const name = 'gfn-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' +
+          p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.png';
+        const url = URL.createObjectURL(blob);
+        const a = el('a', { href: url, download: name });
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+        toast('Saved ' + name);
+      }, 'image/png');
+    } catch (e) {
+      toast('Screenshot failed: ' + e.message);
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Control builders
+   * ------------------------------------------------------------------ */
+  const syncers = {};
+  function syncAll() { for (const k of Object.keys(syncers)) syncers[k](); }
+
+  function slider(key, label, min, max, step, fmt, onChange) {
+    const valEl = el('span', { class: 'bgfn-val' });
+    const input = el('input', { type: 'range', min: min, max: max, step: step, 'aria-label': label });
+    const sync = function () { input.value = S[key]; valEl.textContent = fmt(S[key]); };
+    input.addEventListener('input', function () {
+      S[key] = Number(input.value);
+      valEl.textContent = fmt(S[key]);
+      persist();
+      if (onChange) onChange(key);
+    });
+    syncers[key] = sync;
+    sync();
+    return el('div', { class: 'bgfn-row' }, el('div', { class: 'bgfn-line' }, el('span', { text: label }), valEl), input);
+  }
+
+  function toggle(key, label, onChange) {
+    const input = el('input', { type: 'checkbox' });
+    const sync = function () { input.checked = !!S[key]; };
+    input.addEventListener('change', function () {
+      S[key] = input.checked;
+      persist();
+      if (onChange) onChange(key);
+    });
+    syncers[key] = sync;
+    sync();
+    return el('div', { class: 'bgfn-row' },
+      el('label', { class: 'bgfn-switch' }, el('span', { text: label }), input, el('span', { class: 'bgfn-track' })));
+  }
+
+  function select(key, label, options, onChange) {
+    const sel = el('select', { 'aria-label': label });
+    options.forEach(function (o) { sel.appendChild(el('option', { value: o[0], text: o[1] })); });
+    const sync = function () { sel.value = S[key]; };
+    sel.addEventListener('change', function () {
+      S[key] = sel.value;
+      persist();
+      if (onChange) onChange(key);
+    });
+    syncers[key] = sync;
+    sync();
+    return el('div', { class: 'bgfn-row' }, el('div', { class: 'bgfn-line' }, el('span', { text: label }), sel));
+  }
+
+  function colorPicker(key, label, onChange) {
+    const input = el('input', { type: 'color', 'aria-label': label });
+    const sync = function () { input.value = S[key]; };
+    input.addEventListener('input', function () {
+      S[key] = input.value;
+      persist();
+      if (onChange) onChange(key);
+    });
+    syncers[key] = sync;
+    sync();
+    return el('div', { class: 'bgfn-row' }, el('div', { class: 'bgfn-line' }, el('span', { text: label }), input));
+  }
+
+  function heading(text) { return el('div', { class: 'bgfn-h', text: text }); }
+  function note(text) { return el('p', { class: 'bgfn-note', text: text }); }
+
+  /* ------------------------------------------------------------------ *
+   *  Tabs
+   * ------------------------------------------------------------------ */
+  const PRESETS = [
+    { name: 'Default',     v: { sharpness: 0,  brightness: 100, contrast: 100, saturation: 100 } },
+    { name: 'Vivid HDR',   v: { sharpness: 30, brightness: 105, contrast: 115, saturation: 130 } },
+    { name: 'Night Vision', v: { sharpness: 20, brightness: 135, contrast: 120, saturation: 90 } },
+    { name: 'Ultra Crisp', v: { sharpness: 65, brightness: 102, contrast: 108, saturation: 105 } },
+  ];
+  const presetBtns = [];
+
+  function markPreset() {
+    presetBtns.forEach(function (pb) {
+      const on = Object.keys(pb.preset.v).every(function (k) { return S[k] === pb.preset.v[k]; });
+      pb.btn.classList.toggle('active', on);
+      pb.btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
+
+  function onVideoChange() { applyAll(); markPreset(); }
+
+  function buildVideoTab() {
+    const grid = el('div', { class: 'bgfn-presets' });
+    PRESETS.forEach(function (p) {
+      const btn = el('button', {
+        type: 'button', class: 'bgfn-btn', text: p.name,
+        onclick: function () {
+          Object.assign(S, p.v);
+          persist();
+          syncAll();
+          applyAll();
+          markPreset();
+        },
+      });
+      presetBtns.push({ btn: btn, preset: p });
+      grid.appendChild(btn);
+    });
+
+    return el('div', null,
+      heading('Presets'),
+      grid,
+      heading('Clarity'),
+      slider('sharpness', 'Clarity Boost (sharpening)', 0, 100, 1, function (v) { return v + '%'; }, onVideoChange),
+      heading('Color'),
+      slider('brightness', 'Brightness', 50, 150, 1, function (v) { return v + '%'; }, onVideoChange),
+      slider('contrast', 'Contrast', 50, 150, 1, function (v) { return v + '%'; }, onVideoChange),
+      slider('saturation', 'Saturation', 0, 200, 1, function (v) { return v + '%'; }, onVideoChange),
+      heading('Geometry'),
+      slider('zoom', 'Stream Zoom', 100, 140, 1, function (v) { return v + '%'; }, onVideoChange),
+      select('fit', 'Aspect ratio', [
+        ['contain', 'Default (contain)'],
+        ['fill', 'Stretch to Fill'],
+        ['cover', 'Ultrawide Zoom (cover)'],
+      ], onVideoChange),
+      toggle('hideCursor', 'Hide mouse cursor', onVideoChange)
+    );
+  }
+
+  function buildStreamTab() {
+    const status = el('p', { class: 'bgfn-note', text: 'SDP rewrites this page load: 0' });
+    onSdpPatch = function () { status.textContent = 'SDP rewrites this page load: ' + sdpPatches; };
+    onSdpPatch();
+
+    return el('div', null,
+      heading('WebRTC overrides'),
+      slider('maxBitrate', 'Max bitrate override', 0, 100, 5, function (v) { return v ? v + ' Mbps' : 'Off'; }),
+      select('codec', 'Preferred video codec', [
+        ['auto', 'Auto'],
+        ['AV1', 'AV1'],
+        ['H265', 'H265 (HEVC)'],
+        ['H264', 'H264'],
+      ]),
+      note('These rewrite the connection offer/answer, so they apply the next time a stream connects. Restart your session after changing them. The server may still cap what it sends.'),
+      status
+    );
+  }
+
+  function buildAimAudioTab() {
+    audioStatusEl = el('p', { class: 'bgfn-note', text: 'Not active yet. Browsers require a click to start audio processing.' });
+    const activate = el('button', {
+      type: 'button', class: 'bgfn-btn primary', text: 'Activate audio boost',
+      onclick: function () { activateAudio(); },
+    });
+
+    return el('div', null,
+      heading('Crosshair'),
+      toggle('crosshair', 'Show center crosshair', renderCrosshair),
+      select('xhShape', 'Shape', [
+        ['dot', 'Center Dot'],
+        ['plus', 'Plus Cross +'],
+        ['circle', 'Hollow Circle'],
+      ], renderCrosshair),
+      slider('xhSize', 'Size', 4, 24, 1, function (v) { return v + ' px'; }, renderCrosshair),
+      colorPicker('xhColor', 'Color', renderCrosshair),
+      heading('Audio'),
+      slider('volume', 'Volume booster', 100, 300, 5, function (v) { return v + '%'; }, updateAudio),
+      toggle('mono', 'Force mono audio', updateAudio),
+      el('div', { class: 'bgfn-row' }, activate, audioStatusEl)
+    );
+  }
+
+  function buildToolsTab() {
+    return el('div', null,
+      heading('Monitoring'),
+      toggle('hud', 'Live stats HUD', function () { setHud(S.hud); }),
+      note('Shows resolution, FPS, bitrate, packets lost and ping, refreshed every second.'),
+      heading('Automation'),
+      toggle('antiAfk', 'Anti-AFK keep-alive', function () { setAfk(S.antiAfk); }),
+      note('Sends a tiny mouse movement every 3 minutes.'),
+      toggle('autoSkip', 'Auto-skip feedback popups', function () { setAutoSkip(S.autoSkip); }),
+      note('Clicks visible buttons labeled "skip" or "dismiss".'),
+      heading('Capture'),
+      el('div', { class: 'bgfn-row' }, el('button', {
+        type: 'button', class: 'bgfn-btn primary', text: 'Save clean PNG screenshot',
+        onclick: screenshot,
+      })),
+      note('Captures the raw video frame, without filters or overlays.')
+    );
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  UI assembly
+   * ------------------------------------------------------------------ */
+  let rootEl = null;
+  let panelEl = null;
+
+  function togglePanel(force) {
+    if (!panelEl) return;
+    const show = typeof force === 'boolean' ? force : panelEl.hidden;
+    panelEl.hidden = !show;
+    const tb = document.getElementById('bgfn-toggle');
+    if (tb) tb.setAttribute('aria-expanded', show ? 'true' : 'false');
+  }
+
+  function buildUI() {
+    const tabDefs = [
+      { id: 'video',  label: 'Video',        build: buildVideoTab },
+      { id: 'stream', label: 'Stream',       build: buildStreamTab },
+      { id: 'aim',    label: 'Aim & Audio',  build: buildAimAudioTab },
+      { id: 'tools',  label: 'Tools',        build: buildToolsTab },
+    ];
+    if (!tabDefs.some(function (t) { return t.id === S.tab; })) S.tab = 'video';
+
+    const tabBar = el('div', { class: 'bgfn-tabs', role: 'tablist' });
+    const body = el('div', { class: 'bgfn-body' });
+    const tabBtns = {};
+    const panes = {};
+
+    function showTab(id) {
+      S.tab = id;
+      persist();
+      tabDefs.forEach(function (t) {
+        const on = t.id === id;
+        tabBtns[t.id].classList.toggle('active', on);
+        tabBtns[t.id].setAttribute('aria-selected', on ? 'true' : 'false');
+        panes[t.id].hidden = !on;
+      });
+    }
+
+    tabDefs.forEach(function (t) {
+      tabBtns[t.id] = el('button', {
+        type: 'button', class: 'bgfn-tab', role: 'tab', text: t.label,
+        onclick: function () { showTab(t.id); },
+      });
+      panes[t.id] = el('div', { role: 'tabpanel', hidden: 'hidden' }, t.build());
+      tabBar.appendChild(tabBtns[t.id]);
+      body.appendChild(panes[t.id]);
+    });
+    showTab(S.tab);
+
+    panelEl = el('div', { id: 'bgfn-panel', hidden: 'hidden', role: 'dialog', 'aria-label': 'Better GFN settings' },
+      el('div', { class: 'bgfn-head' },
+        el('span', { class: 'bgfn-title', text: 'Better GFN' }),
+        el('span', { class: 'bgfn-hint', text: 'F8 to show or hide' })),
+      tabBar,
+      body);
+
+    // Keep key presses inside the menu from reaching the game or app.
+    ['keydown', 'keyup', 'keypress'].forEach(function (evt) {
+      panelEl.addEventListener(evt, function (e) { e.stopPropagation(); });
+    });
+
+    const toggleBtn = el('button', {
+      id: 'bgfn-toggle', type: 'button', text: '⚡ Better GFN', 'aria-expanded': 'false',
+      onclick: function () { togglePanel(); },
+    });
+
+    xhEl = el('div', { id: 'bgfn-xh', hidden: 'hidden', 'aria-hidden': 'true' });
+    toastEl = el('div', { id: 'bgfn-toast', hidden: 'hidden', role: 'status' });
+
+    rootEl = el('div', { id: 'bgfn-root' }, toggleBtn, panelEl, xhEl, buildHud(), toastEl);
+    document.body.appendChild(rootEl);
+    document.body.appendChild(buildSharpenSvg());
+  }
+
+  // Keep overlays visible when the page goes fullscreen on a container element.
+  function onFullscreenChange() {
+    if (!rootEl) return;
+    const fs = document.fullscreenElement;
+    const target = fs && fs.tagName !== 'VIDEO' ? fs : document.body;
+    if (rootEl.parentNode !== target) target.appendChild(rootEl);
+  }
+
+  function init() {
+    if (document.getElementById('bgfn-root')) return;
+    buildUI();
+    updateKernel();
+    renderCrosshair();
+    markPreset();
+    applyAll();
+    startVideoObserver();
+    setHud(S.hud);
+    setAfk(S.antiAfk);
+    setAutoSkip(S.autoSkip);
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+  }
+
+  window.addEventListener('keydown', function (e) {
+    if (e.key !== 'F8') return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.repeat) togglePanel();
+  }, true);
+
+  if (document.body) init();
+  else document.addEventListener('DOMContentLoaded', init, { once: true });
+})();
